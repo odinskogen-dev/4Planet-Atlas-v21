@@ -1,8 +1,14 @@
 'use client';
 
-import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import dynamic from 'next/dynamic';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AtlasNode, LayerId } from '@/types/atlas';
 import { getNodeColor, getNodeSize } from '@/lib/atlas';
+
+const ReactGlobe = dynamic(() => import('react-globe.gl'), {
+  ssr: false,
+  loading: () => null,
+});
 
 interface GlobeViewProps {
   nodes: AtlasNode[];
@@ -20,7 +26,7 @@ interface GlobePoint {
   label: string;
 }
 
-const INIT_TIMEOUT_MS = 6000;
+const INIT_TIMEOUT_MS = 8000;
 
 export default function GlobeView({
   nodes,
@@ -28,198 +34,96 @@ export default function GlobeView({
   selectedId,
   onSelect,
 }: GlobeViewProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const globeRef = useRef<any>(null);
-  const animationFrameRef = useRef<number | null>(null);
-  const autoRotateRef = useRef(true);
-  const interactingRef = useRef(false);
-  const autoRotateTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Memoize points so they only change when data actually changes
   const points: GlobePoint[] = useMemo(() => {
     return nodes.map((node) => ({
       lat: node.coordinates.lat,
       lng: node.coordinates.lng,
-      size: selectedId === node.id ? getNodeSize(true) : getNodeSize(false),
+      size: selectedId === node.id ? getNodeSize(true) * 1.25 : getNodeSize(false),
       color: selectedId === node.id ? '#ffffff' : getNodeColor(node, activeLayers),
       id: node.id,
       label: node.name,
     }));
   }, [nodes, selectedId, activeLayers]);
 
-  // Initialize globe once on mount
   useEffect(() => {
-    if (!containerRef.current) return;
+    const el = wrapperRef.current;
+    if (!el) return;
 
-    let mounted = true;
-    let initTimeout: NodeJS.Timeout | null = null;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      setDimensions({
+        width: Math.max(1, Math.floor(rect.width)),
+        height: Math.max(1, Math.floor(rect.height)),
+      });
+    };
 
-    // Set timeout for initialization
-    initTimeout = setTimeout(() => {
-      if (!ready && mounted) {
-        setError('Globe initialization timed out. Check browser console.');
+    updateSize();
+
+    const resizeObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(updateSize)
+      : null;
+
+    resizeObserver?.observe(el);
+    window.addEventListener('resize', updateSize);
+
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', updateSize);
+    };
+  }, []);
+
+  useEffect(() => {
+    const timeout = setTimeout(() => {
+      if (!ready) {
+        setError('Globe initialisation timed out. The atlas data remains available, but the 3D view could not start.');
       }
     }, INIT_TIMEOUT_MS);
 
-    async function initGlobe() {
-      try {
-        // Import globe.gl dynamically
-        const Globe: any = (await import('globe.gl')).default;
+    return () => clearTimeout(timeout);
+  }, [ready]);
 
-        if (!mounted || !containerRef.current) return;
-
-        // Create globe instance
-        const globe = Globe({ animateIn: false })(containerRef.current);
-        globeRef.current = globe;
-
-        // Configure globe
-        globe
-          .width(containerRef.current.clientWidth)
-          .height(containerRef.current.clientHeight)
-          .backgroundColor('rgba(0,0,0,0)')
-          .globeImageUrl(
-            'https://unpkg.com/three-globe@2.27/example/img/earth-dark.jpg'
-          )
-          .bumpImageUrl(
-            'https://unpkg.com/three-globe@2.27/example/img/earth-topology.png'
-          )
-          .atmosphereColor('#2E2EFF')
-          .atmosphereAltitude(0.18)
-          .pointsData([])
-          .pointLat('lat')
-          .pointLng('lng')
-          .pointColor('color')
-          .pointSize('size')
-          .pointResolution(12)
-          .onPointClick((point: any) => {
-            if (point?.id) onSelect(point.id);
-          })
-          .onPointHover((point: any) => {
-            if (containerRef.current) {
-              containerRef.current.style.cursor = point ? 'pointer' : 'grab';
-            }
-          });
-
-        // Configure controls
-        const controls = globe.controls();
-        if (controls) {
-          controls.autoRotate = true;
-          controls.autoRotateSpeed = 0.4;
-          controls.enableZoom = true;
-          controls.minDistance = 200;
-          controls.maxDistance = 600;
-          controls.enableDamping = true;
-          controls.dampingFactor = 0.08;
-
-          // Interaction handlers
-          const onInteractionStart = () => {
-            interactingRef.current = true;
-            autoRotateRef.current = false;
-            controls.autoRotate = false;
-          };
-
-          const onInteractionEnd = () => {
-            // Clear existing timeout
-            if (autoRotateTimeoutRef.current) {
-              clearTimeout(autoRotateTimeoutRef.current);
-            }
-            // Resume after 3 seconds
-            autoRotateTimeoutRef.current = setTimeout(() => {
-              autoRotateRef.current = true;
-              interactingRef.current = false;
-              if (globeRef.current?.controls()) {
-                globeRef.current.controls().autoRotate = true;
-              }
-            }, 3000);
-          };
-
-          controls.addEventListener('start', onInteractionStart);
-          controls.addEventListener('end', onInteractionEnd);
-        }
-
-        // Animation loop
-        function animate() {
-          animationFrameRef.current = requestAnimationFrame(animate);
-          if (autoRotateRef.current && globeRef.current?.controls()) {
-            globeRef.current.controls().autoRotate = true;
-          }
-        }
-        animate();
-
-        // Handle window resize
-        const handleResize = () => {
-          if (!containerRef.current || !globeRef.current) return;
-          globeRef.current
-            .width(containerRef.current.clientWidth)
-            .height(containerRef.current.clientHeight);
-        };
-
-        window.addEventListener('resize', handleResize);
-
-        if (initTimeout) clearTimeout(initTimeout);
-        if (mounted) {
-          setReady(true);
-          setError(null);
-        }
-
-        // Return cleanup function
-        return () => {
-          window.removeEventListener('resize', handleResize);
-          if (animationFrameRef.current !== null) {
-            cancelAnimationFrame(animationFrameRef.current);
-          }
-          if (autoRotateTimeoutRef.current) {
-            clearTimeout(autoRotateTimeoutRef.current);
-          }
-          // Clear globe instance
-          if (globeRef.current) {
-            try {
-              globeRef.current = null;
-            } catch (e) {
-              // Silently fail
-            }
-          }
-        };
-      } catch (err) {
-        console.error('Globe initialization error:', err);
-        if (mounted) {
-          setError('Failed to load 3D globe. Check browser console for details.');
-        }
-      }
-    }
-
-    const cleanup = initGlobe();
-
-    return () => {
-      mounted = false;
-      if (initTimeout) clearTimeout(initTimeout);
-      if (autoRotateTimeoutRef.current) {
-        clearTimeout(autoRotateTimeoutRef.current);
-      }
-      if (animationFrameRef.current !== null) {
-        cancelAnimationFrame(animationFrameRef.current);
-      }
-      // Call the cleanup from initGlobe
-      cleanup?.then((cleanupFn) => {
-        if (cleanupFn) cleanupFn();
-      });
-    };
-  }, []); // Empty dependency array - init only once
-
-  // Update points data in separate effect
-  useEffect(() => {
-    if (!globeRef.current) return;
+  const handleGlobeReady = useCallback(() => {
     try {
-      globeRef.current.pointsData(points);
+      const controls = globeRef.current?.controls?.();
+      if (controls) {
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 0.35;
+        controls.enableZoom = true;
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.08;
+        controls.minDistance = 160;
+        controls.maxDistance = 650;
+      }
+      setReady(true);
+      setError(null);
     } catch (err) {
-      console.error('Error updating globe points:', err);
+      console.error('Globe ready handler failed:', err);
+      setError('The globe loaded, but controls failed to initialise.');
     }
-  }, [points]);
+  }, []);
 
-  // Fly to selected node in separate effect
+  const pauseAutoRotate = useCallback(() => {
+    try {
+      const controls = globeRef.current?.controls?.();
+      if (controls) controls.autoRotate = false;
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = setTimeout(() => {
+        const nextControls = globeRef.current?.controls?.();
+        if (nextControls) nextControls.autoRotate = true;
+      }, 3000);
+    } catch (err) {
+      console.error('Unable to update globe controls:', err);
+    }
+  }, []);
+
   useEffect(() => {
     if (!selectedId || !globeRef.current) return;
     const node = nodes.find((n) => n.id === selectedId);
@@ -228,23 +132,59 @@ export default function GlobeView({
     try {
       globeRef.current.pointOfView(
         { lat: node.coordinates.lat, lng: node.coordinates.lng, altitude: 1.8 },
-        800
+        900
       );
     } catch (err) {
-      console.error('Error flying to node:', err);
+      console.error('Failed to move globe camera:', err);
     }
   }, [selectedId, nodes]);
 
+  useEffect(() => {
+    return () => {
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+    };
+  }, []);
+
   return (
     <div
-      ref={containerRef}
+      ref={wrapperRef}
       style={{
         position: 'absolute',
         inset: 0,
         cursor: 'grab',
         background: '#050505',
       }}
+      onPointerDown={pauseAutoRotate}
+      onWheel={pauseAutoRotate}
     >
+      {dimensions.width > 0 && dimensions.height > 0 && !error && (
+        <ReactGlobe
+          ref={globeRef}
+          width={dimensions.width}
+          height={dimensions.height}
+          backgroundColor="rgba(0,0,0,0)"
+          globeImageUrl="https://unpkg.com/three-globe@2.27/example/img/earth-dark.jpg"
+          bumpImageUrl="https://unpkg.com/three-globe@2.27/example/img/earth-topology.png"
+          atmosphereColor="#2E2EFF"
+          atmosphereAltitude={0.18}
+          pointsData={points}
+          pointLat="lat"
+          pointLng="lng"
+          pointColor="color"
+          pointAltitude={0.015}
+          pointRadius="size"
+          pointResolution={16}
+          pointLabel={(point: any) => point?.label ?? ''}
+          onPointClick={(point: any) => {
+            if (point?.id) onSelect(point.id);
+          }}
+          onPointHover={(point: any) => {
+            if (wrapperRef.current) wrapperRef.current.style.cursor = point ? 'pointer' : 'grab';
+          }}
+          onGlobeReady={handleGlobeReady}
+        />
+      )}
+
       {!ready && !error && (
         <div
           style={{
@@ -293,21 +233,23 @@ export default function GlobeView({
             justifyContent: 'center',
             background: 'rgba(5,5,5,0.95)',
             zIndex: 5,
+            padding: '24px',
           }}
         >
-          <div style={{ textAlign: 'center', maxWidth: '400px' }}>
+          <div style={{ textAlign: 'center', maxWidth: '520px' }}>
             <p
               style={{
                 fontSize: '12px',
-                color: 'rgba(255,255,255,0.6)',
+                color: 'rgba(255,255,255,0.62)',
                 lineHeight: '1.8',
-                marginBottom: '16px',
+                marginBottom: '12px',
               }}
             >
               {error}
             </p>
-            <p style={{ fontSize: '10px', color: 'rgba(255,255,255,0.3)' }}>
-              WebGL must be enabled. Try reloading the page or using a different browser.
+            <p style={{ fontSize: '10px', color: 'rgba(255,255,255,0.32)', lineHeight: '1.7' }}>
+              The rest of ATLAS should remain available. This usually means WebGL, texture loading,
+              or the browser graphics context failed. Reload once, then test another browser if needed.
             </p>
           </div>
         </div>
